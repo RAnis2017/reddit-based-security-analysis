@@ -1,0 +1,14 @@
+{
+  "name": "reddit-based-security-analysis",
+  "private": true,
+  "scripts": {
+    "dev": "concurrently \"npm run dev --prefix apps/api\" \"npm run dev --prefix apps/web\"",
+    "build": "npm run build --prefix apps/api && npm run build --prefix apps/web",
+    "ingest": "npm run ingest --prefix apps/api",
+    "db:push": "npm run db:push --prefix apps/api",
+    "prisma:generate": "npm run prisma:generate --prefix apps/api"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}
