@@ -1,0 +1,235 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+enum SourceTier {
+  tier_1
+  tier_2
+  tier_3
+}
+
+enum ItemType {
+  post
+  comment
+}
+
+enum EntityType {
+  organization
+  sector
+  geography
+  cve
+  malware
+  campaign
+  ioc
+  scam_type
+  victim_group
+  telecom_provider
+  bank
+  public_sector_body
+}
+
+enum CaseStatus {
+  open
+  machine_prioritized
+  analyst_validated
+  dismissed
+  escalated
+}
+
+enum EvidenceType {
+  claim
+  indicator
+  corroboration
+  contradiction
+  debunk
+  contextual_reference
+}
+
+enum PriorityBand {
+  critical
+  high
+  medium
+  low
+}
+
+enum ReviewStatus {
+  unreviewed
+  machine_prioritized
+  analyst_validated
+  dismissed
+  escalated
+}
+
+enum WatchType {
+  organization
+  keyword
+  threat_category
+  sector
+  geography
+}
+
+model Source {
+  id            String       @id @default(cuid())
+  platform      String       @default("reddit")
+  subreddit     String       @unique
+  sourceTier    SourceTier
+  priorityLevel Int          @default(1)
+  healthStatus  String       @default("active")
+  redditItems   RedditItem[]
+  createdAt     DateTime     @default(now())
+  updatedAt     DateTime     @updatedAt
+}
+
+model RedditItem {
+  id                    String          @id @default(cuid())
+  externalId            String          @unique
+  itemType              ItemType
+  parentPostExternalId  String?
+  parentCommentExternalId String?
+  authorName            String?
+  authorCreatedAt       DateTime?
+  createdAt             DateTime
+  editedAt              DateTime?
+  deletedAt             DateTime?
+  permalink             String
+  title                 String?
+  bodyText              String
+  language              String?
+  score                 Int?
+  numComments           Int?
+  subreddit             String
+  metadata              String?
+  sourceId              String
+  source                Source          @relation(fields: [sourceId], references: [id], onDelete: Cascade)
+  caseLinks             CaseRedditItem[]
+  evidence              EvidenceRecord[]
+  extractedEntities     ExtractedEntity[]
+  ingestedAt            DateTime        @default(now())
+  updatedAt             DateTime        @updatedAt
+}
+
+model Case {
+  id                  String          @id @default(cuid())
+  externalKey         String          @unique
+  title               String
+  threatCategory      String
+  caseStatus          CaseStatus      @default(open)
+  summaryAnalyst      String?
+  summaryExecutive    String?
+  whyItMatters        String?
+  firstSeenAt         DateTime
+  lastUpdatedAt       DateTime
+  primaryRegion       String?
+  primarySector       String?
+  affectedEntitiesJson String?
+  isNewEvent          Boolean         @default(true)
+  isResurfacedEvent   Boolean         @default(false)
+  isDuplicateCluster  Boolean         @default(false)
+  analystNotes        String?
+  evidence            EvidenceRecord[]
+  entities            ExtractedEntity[]
+  redditItems         CaseRedditItem[]
+  alert               Alert?
+  scoreBreakdown      ScoreBreakdown?
+  createdAt           DateTime        @default(now())
+  updatedAt           DateTime        @updatedAt
+}
+
+model CaseRedditItem {
+  caseId      String
+  redditItemId String
+  linkedAt    DateTime   @default(now())
+  case        Case       @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  redditItem  RedditItem @relation(fields: [redditItemId], references: [id], onDelete: Cascade)
+
+  @@id([caseId, redditItemId])
+}
+
+model ExtractedEntity {
+  id              String     @id @default(cuid())
+  entityType      EntityType
+  rawValue        String
+  normalizedValue String
+  confidence      Float
+  spanText        String?
+  metadata        String?
+  caseId          String
+  redditItemId    String?
+  case            Case       @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  redditItem      RedditItem? @relation(fields: [redditItemId], references: [id], onDelete: SetNull)
+  createdAt       DateTime   @default(now())
+}
+
+model EvidenceRecord {
+  id                 String       @id @default(cuid())
+  evidenceType       EvidenceType
+  snippet            String
+  snippetStartOffset Int?
+  snippetEndOffset   Int?
+  evidenceStrength   Float        @default(0)
+  capturedAt         DateTime     @default(now())
+  metadata           String?
+  caseId             String
+  itemId             String?
+  case               Case         @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  redditItem         RedditItem?  @relation(fields: [itemId], references: [id], onDelete: SetNull)
+}
+
+model Alert {
+  id                    String        @id @default(cuid())
+  confidenceScore       Int
+  severityScore         Int
+  urgencyScore          Int
+  noveltyScore          Int
+  regionalRelevanceScore Int
+  sectorRelevanceScore  Int
+  priorityBand          PriorityBand
+  whySurfaced           String
+  corroborationCount    Int           @default(0)
+  sourceCount           Int           @default(1)
+  reviewStatus          ReviewStatus  @default(unreviewed)
+  caseId                String        @unique
+  case                  Case          @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  createdAt             DateTime      @default(now())
+  updatedAt             DateTime      @updatedAt
+}
+
+model ScoreBreakdown {
+  id                    String   @id @default(cuid())
+  sourceQualityScore    Int
+  authorReputationScore Int
+  cyberLanguageScore    Int
+  evidenceDensityScore  Int
+  corroborationScore    Int
+  recencyScore          Int
+  externalAlignmentScore Int
+  noveltyScore          Int
+  contradictionPenalty  Int
+  memePenalty           Int
+  sarcasmPenalty        Int
+  duplicatePenalty      Int
+  finalConfidenceScore  Int
+  rationaleText         String
+  metadata              String?
+  caseId                String   @unique
+  case                  Case     @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+}
+
+model Watchlist {
+  id              String    @id @default(cuid())
+  watchType       WatchType
+  normalizedValue String
+  regionScope     String?
+  subscriber      String
+  deliveryMode    String
+  metadata        String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+}
