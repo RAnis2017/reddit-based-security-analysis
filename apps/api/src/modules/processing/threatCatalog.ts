@@ -56,6 +56,25 @@ export const threatCatalog = [
   }
 ] as const;
 
+export const cyberContextTerms = [
+  "threat",
+  "attack",
+  "breach",
+  "compromise",
+  "malicious",
+  "vulnerability",
+  "exploit",
+  "phishing",
+  "malware",
+  "ransomware",
+  "credential",
+  "scam",
+  "fraud",
+  "spoof",
+  "botnet",
+  "payload"
+] as const;
+
 export const sectorKeywords = {
   "banking and financial services": ["bank", "payment", "card", "finance", "wallet", "fintech"],
   "telecom and ISP": ["telecom", "carrier", "isp", "sim", "sms", "otp"],
@@ -80,7 +99,6 @@ export const uaeSignals = [
   "aed",
   ".ae",
   "emirates id",
-  "whatsapp",
   "dubizzle",
   "etisalat",
   "du telecom",
@@ -90,7 +108,7 @@ export const uaeSignals = [
 
 export const uaeOrganizations = [
   "etisalat",
-  "du",
+  "du telecom",
   "adcb",
   "emirates nbd",
   "fab",

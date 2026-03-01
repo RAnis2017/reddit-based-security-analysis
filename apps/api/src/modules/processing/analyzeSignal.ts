@@ -7,7 +7,13 @@ import {
 } from "@prisma/client";
 
 import type { RedditComment, RedditPost } from "../ingestion/redditClient.js";
-import { sectorKeywords, threatCatalog, uaeOrganizations, uaeSignals } from "./threatCatalog.js";
+import {
+  cyberContextTerms,
+  sectorKeywords,
+  threatCatalog,
+  uaeOrganizations,
+  uaeSignals
+} from "./threatCatalog.js";
 
 type ExtractedEntityDraft = {
   confidence: number;
@@ -92,13 +98,27 @@ function clampScore(score: number): number {
   return Math.max(0, Math.min(100, Math.round(score)));
 }
 
-function selectThreatCategory(text: string) {
-  const normalizedText = normalize(text);
+function escapeRegex(value: string) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
+function containsKeyword(text: string, keyword: string): boolean {
+  const normalizedText = normalize(text);
+  const normalizedKeyword = normalize(keyword);
+
+  if (normalizedKeyword.includes(".") || normalizedKeyword.includes("-") || normalizedKeyword.includes(" ")) {
+    return normalizedText.includes(normalizedKeyword);
+  }
+
+  const pattern = new RegExp(`\\b${escapeRegex(normalizedKeyword)}\\b`, "i");
+  return pattern.test(text);
+}
+
+function selectThreatCategory(text: string) {
   const ranked = threatCatalog
     .map((item) => ({
       ...item,
-      matches: item.keywords.filter((keyword) => normalizedText.includes(keyword))
+      matches: item.keywords.filter((keyword) => containsKeyword(text, keyword))
     }))
     .filter((item) => item.matches.length > 0)
     .sort((left, right) => right.matches.length - left.matches.length);
@@ -119,12 +139,10 @@ function selectThreatCategory(text: string) {
 }
 
 function selectPrimarySector(text: string): string | null {
-  const normalizedText = normalize(text);
-
   const scored = Object.entries(sectorKeywords)
     .map(([sector, keywords]) => ({
       sector,
-      score: keywords.filter((keyword) => normalizedText.includes(keyword)).length
+      score: keywords.filter((keyword) => containsKeyword(text, keyword)).length
     }))
     .filter((item) => item.score > 0)
     .sort((left, right) => right.score - left.score);
@@ -133,13 +151,12 @@ function selectPrimarySector(text: string): string | null {
 }
 
 function detectRegion(text: string) {
-  const normalizedText = normalize(text);
-  const matches = uaeSignals.filter((keyword) => normalizedText.includes(keyword));
+  const matches = uaeSignals.filter((keyword) => containsKeyword(text, keyword));
 
   return {
     matches,
     primaryRegion: matches.length > 0 ? "UAE" : "Global",
-    regionalRelevanceScore: clampScore(matches.length * 18 + (normalizedText.includes(".ae") ? 12 : 0))
+    regionalRelevanceScore: clampScore(matches.length * 18 + (containsKeyword(text, ".ae") ? 12 : 0))
   };
 }
 
@@ -152,7 +169,6 @@ function buildEntityMetadata(reason: string, matches: string[]) {
 
 function extractEntities(text: string, primarySector: string | null, regionMatches: string[]) {
   const entities: ExtractedEntityDraft[] = [];
-  const normalizedText = normalize(text);
   const unique = new Set<string>();
 
   const cveMatches = text.match(/CVE-\d{4}-\d{4,7}/gi) ?? [];
@@ -191,7 +207,7 @@ function extractEntities(text: string, primarySector: string | null, regionMatch
   }
 
   for (const organization of uaeOrganizations) {
-    if (!normalizedText.includes(organization)) {
+    if (!containsKeyword(text, organization)) {
       continue;
     }
 
@@ -241,6 +257,10 @@ function extractEntities(text: string, primarySector: string | null, regionMatch
   return entities;
 }
 
+function detectCyberContext(text: string) {
+  return cyberContextTerms.filter((term) => containsKeyword(text, term));
+}
+
 function createEvidence(post: RedditPost, comments: RedditComment[], categoryKeywords: string[]) {
   const evidence: EvidenceDraft[] = [];
 
@@ -285,10 +305,14 @@ export function analyzeSignal({ comments, post, sourceTier }: AnalysisInput): Ca
     .filter(Boolean)
     .join("\n");
   const { category, matchedKeywords, severityBase } = selectThreatCategory(combinedText);
+  const cyberContextMatches = detectCyberContext(combinedText);
   const region = detectRegion(combinedText);
   const primarySector = selectPrimarySector(combinedText);
   const entities = extractEntities(combinedText, primarySector, region.matches);
   const evidence = createEvidence(post, comments, matchedKeywords);
+  const cveHits = entities.filter((entity) => entity.entityType === EntityType.cve).length;
+  const hasConcreteCyberSignal =
+    matchedKeywords.length > 0 || cveHits > 0 || cyberContextMatches.length >= 2;
   const ageHours = (Date.now() - post.created_utc * 1000) / 3_600_000;
   const contradictionPenalty = comments.some((comment) =>
     /\b(fake|debunk|repost|old news|not true)\b/i.test(comment.body)
@@ -299,18 +323,22 @@ export function analyzeSignal({ comments, post, sourceTier }: AnalysisInput): Ca
   const memePenalty = /\b(meme|shitpost|lol|lmao)\b/i.test(combinedText) ? 12 : 0;
   const sourceQualityScore =
     sourceTier === SourceTier.tier_1 ? 84 : sourceTier === SourceTier.tier_2 ? 72 : 58;
-  const cyberLanguageScore = clampScore(42 + matchedKeywords.length * 12 + entities.length * 4);
-  const evidenceDensityScore = clampScore(36 + evidence.length * 13 + entities.length * 7);
+  const cyberLanguageScore = hasConcreteCyberSignal
+    ? clampScore(24 + matchedKeywords.length * 16 + cyberContextMatches.length * 10 + cveHits * 18)
+    : 8;
+  const evidenceDensityScore = hasConcreteCyberSignal
+    ? clampScore(24 + evidence.length * 13 + entities.length * 6)
+    : clampScore(10 + evidence.length * 3);
   const corroborationScore = clampScore(24 + Math.min(comments.length, 8) * 7);
   const recencyScore = clampScore(100 - ageHours * 3.5);
   const externalAlignmentScore = clampScore(
-    (entities.some((entity) => entity.entityType === EntityType.cve) ? 24 : 0) +
-      (entities.some((entity) => entity.entityType === EntityType.organization) ? 22 : 0) +
-      (region.primaryRegion === "UAE" ? 20 : 8)
+    (entities.some((entity) => entity.entityType === EntityType.cve) ? 30 : 0) +
+      (matchedKeywords.length > 0 ? 18 : 0) +
+      (cyberContextMatches.length >= 2 ? 14 : 0)
   );
   const authorReputationScore = clampScore(30 + Math.max(0, Math.min(post.score, 40)));
   const noveltyScore = clampScore(ageHours < 24 ? 82 : ageHours < 72 ? 64 : 42);
-  const finalConfidenceScore = clampScore(
+  const weightedConfidence = clampScore(
     sourceQualityScore * 0.2 +
       cyberLanguageScore * 0.15 +
       evidenceDensityScore * 0.2 +
@@ -322,18 +350,21 @@ export function analyzeSignal({ comments, post, sourceTier }: AnalysisInput): Ca
       sarcasmPenalty -
       memePenalty
   );
+  const finalConfidenceScore = hasConcreteCyberSignal
+    ? weightedConfidence
+    : Math.min(weightedConfidence, 20);
   const severityScore = clampScore(
-    severityBase +
+    (hasConcreteCyberSignal ? severityBase : 10) +
       (primarySector === "banking and financial services" ? 8 : 0) +
-      (region.primaryRegion === "UAE" ? 4 : 0)
+      (region.primaryRegion === "UAE" && hasConcreteCyberSignal ? 4 : 0)
   );
   const urgencyScore = clampScore(
-    48 +
+    (hasConcreteCyberSignal ? 48 : 8) +
       (ageHours < 24 ? 24 : 12) +
       (matchedKeywords.includes("phishing") || matchedKeywords.includes("smishing") ? 10 : 0) +
-      Math.min(comments.length * 4, 18)
+      (hasConcreteCyberSignal ? Math.min(comments.length * 4, 18) : 0)
   );
-  const sectorRelevanceScore = clampScore(primarySector ? 76 : 38);
+  const sectorRelevanceScore = clampScore(primarySector && hasConcreteCyberSignal ? 76 : 10);
   const priorityBand =
     severityScore >= 85 || urgencyScore >= 85
       ? PriorityBand.critical
@@ -345,8 +376,10 @@ export function analyzeSignal({ comments, post, sourceTier }: AnalysisInput): Ca
   const reviewStatus =
     finalConfidenceScore >= 70 ? ReviewStatus.machine_prioritized : ReviewStatus.unreviewed;
   const whySurfaced = [
+    hasConcreteCyberSignal ? null : "suppressed: insufficient cyber evidence",
     matchedKeywords.length > 0 ? `${matchedKeywords.length} cyber-signal keyword hits` : null,
-    region.primaryRegion === "UAE" ? "direct UAE relevance" : null,
+    cyberContextMatches.length > 0 ? `${cyberContextMatches.length} cyber-context hits` : null,
+    region.primaryRegion === "UAE" && hasConcreteCyberSignal ? "direct UAE relevance" : null,
     evidence.length > 1 ? `${evidence.length} supporting snippets` : null,
     finalConfidenceScore >= 70 ? "confidence above priority threshold" : "kept below priority threshold"
   ]
@@ -354,34 +387,43 @@ export function analyzeSignal({ comments, post, sourceTier }: AnalysisInput): Ca
     .join("; ");
   const rationaleText = [
     `Source tier contributed ${sourceQualityScore}/100.`,
-    `Cyber-language strength scored ${cyberLanguageScore}/100 from matched threat vocabulary.`,
+    `Cyber-language strength scored ${cyberLanguageScore}/100 from matched threat vocabulary and context terms.`,
     `Evidence density scored ${evidenceDensityScore}/100 across ${evidence.length} snippets and ${entities.length} entities.`,
+    hasConcreteCyberSignal
+      ? `${matchedKeywords.length} direct threat matches and ${cyberContextMatches.length} cyber-context matches were detected.`
+      : `No direct cyber signal was detected, so confidence was capped.`,
     contradictionPenalty > 0 ? `Contradiction penalty applied at ${contradictionPenalty}.` : null,
     memePenalty > 0 ? `Meme penalty applied at ${memePenalty}.` : null
   ]
     .filter(Boolean)
     .join(" ");
 
-  const analystSummary = `${category} chatter from r/${post.subreddit} matched ${matchedKeywords.length || 1} notable signal${
+  const analystSummary = `${hasConcreteCyberSignal ? category : "non-cyber discussion"} chatter from r/${post.subreddit} matched ${matchedKeywords.length} notable signal${
     matchedKeywords.length === 1 ? "" : "s"
-  } and ${region.primaryRegion === "UAE" ? "shows UAE relevance." : "is currently scoped as global."}`;
+  } and ${region.primaryRegion === "UAE" && hasConcreteCyberSignal ? "shows UAE relevance." : "is currently scoped as global or suppressed."}`;
   const executiveSummary =
-    region.primaryRegion === "UAE"
+    !hasConcreteCyberSignal
+      ? `This discussion was suppressed because it lacks concrete cyber-threat indicators.`
+      : region.primaryRegion === "UAE"
       ? `Potential ${category} affecting UAE-linked users or brands requires analyst review.`
       : `Potential ${category} surfaced from Reddit discussion and is ready for analyst triage.`;
   const title =
-    region.primaryRegion === "UAE"
+    !hasConcreteCyberSignal
+      ? `suppressed non-cyber discussion from Reddit`
+      : region.primaryRegion === "UAE"
       ? `${category} signal with UAE relevance`
       : `${category} signal from Reddit`;
   const whyItMatters =
-    region.primaryRegion === "UAE"
+    !hasConcreteCyberSignal
+      ? `The source mentions regional terms but does not provide enough cyber evidence to qualify as a threat case.`
+      : region.primaryRegion === "UAE"
       ? `The discussion references UAE-specific terms or organizations, which makes it suitable for the default regional queue.`
       : `The discussion is cyber-relevant but does not yet have strong UAE indicators.`;
 
   return {
-    threatCategory: category,
-    primaryRegion: region.primaryRegion,
-    primarySector,
+    threatCategory: hasConcreteCyberSignal ? category : "non-cyber discussion",
+    primaryRegion: hasConcreteCyberSignal ? region.primaryRegion : "Global",
+    primarySector: hasConcreteCyberSignal ? primarySector : null,
     affectedEntitiesJson: JSON.stringify(
       entities
         .filter((entity) => entity.entityType === EntityType.organization || entity.entityType === EntityType.geography)
